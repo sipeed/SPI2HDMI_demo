@@ -171,7 +171,37 @@ static inline void s2h_write_pixels(spi2hdmi_t *d,
     s2h_cmd(d, S2H_RAMWR, data, n);
 }
 
-/* fill the current window with one RGB565 color (RGB565 mode only) */
+/*
+ * FIFO-overflow throttle for narrow writes.
+ *
+ * The module's FPGA has a 512-byte SPI receive FIFO.  For a narrow window
+ * (few bytes per row) every row triggers a ~1-8 us HyperRAM burst flush
+ * that stalls the FIFO consumer while the SPI master keeps pushing data
+ * in.  On fast MCUs (ESP32 at 40+ MHz) this can overflow the FIFO; a
+ * hardware discard flag then silently drops all remaining bytes in the
+ * current CS transaction.
+ *
+ * Call s2h_throttle() after any fill whose per-row byte count is small
+ * (< 64 bytes, i.e. < 32 pixels in RGB565).  On slow MCUs (CH32V003,
+ * STC8) the per-byte software overhead already paces the transfer, so the
+ * throttle is a no-op in practice.
+ *
+ * The delay_us callback may be NULL if no delay function is available;
+ * callers on fast platforms should provide one (e.g. delayMicroseconds).
+ */
+static inline void s2h_throttle(uint16_t w, uint16_t h,
+                                void (*delay_us)(uint32_t))
+{
+    uint32_t row_bytes = (uint32_t)w * 2; /* RGB565 */
+    if (row_bytes >= 64 || h <= 1 || !delay_us) return;
+    uint32_t drain = (uint32_t)h * 3;     /* ~3 us per flush, conservative */
+    uint32_t spi   = (row_bytes * h) / 4; /* ~4 MB/s effective */
+    if (drain > spi) delay_us(drain - spi);
+}
+
+/* fill the current window with one RGB565 color (RGB565 mode only).
+ * For narrow fills (w < 32 px) on fast MCUs, call s2h_throttle() after
+ * this function returns to prevent FIFO overflow on the next draw. */
 static inline void s2h_fill565(spi2hdmi_t *d, uint16_t x0, uint16_t y0,
                                uint16_t x1, uint16_t y1, uint16_t color)
 {
